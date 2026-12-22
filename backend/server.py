@@ -232,7 +232,8 @@ async def list_agents():
 @app.post("/api/ingest")
 async def ingest_document(doc: IngestRequest):
     col = rag_store.get_collection(doc.collection)
-    col.add_document(doc_id=doc.doc_id, title=doc.title, content=doc.content)
+    rag_store.custom_doc_ids.add(doc.doc_id)
+    col.add_document(doc_id=doc.doc_id, title=doc.title, content=doc.content, is_custom=True)
     return {
         "status": "ingested",
         "doc_id": doc.doc_id,

@@ -1,10 +1,97 @@
 import asyncio
+import io
+import json
 import unittest
+from unittest.mock import patch
 
 from backend.llm_manager import SmartLLMManager, mask_api_key
 
 
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict):
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
 class SmartLLMManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gemini_thinking_model_scales_output_tokens_and_retries(self):
+        mgr = SmartLLMManager()
+        mgr.ollama_enabled = False
+        mgr.providers["google"].authenticated = True
+        mgr.providers["google"].enabled = True
+        mgr.providers["google"].selected_model = "gemini-3-flash-preview"
+
+        recorded_max_tokens = []
+        responses = [
+            (200, {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"thought": True, "text": "internal thought"}]}}]}, ""),
+            (200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"thought": True, "text": "thinking"}, {"text": "{\"ok\": true}"}]}}]}, ""),
+        ]
+
+        async def fake_http_request(method, url, headers=None, json_body=None, timeout=35.0):
+            recorded_max_tokens.append(json_body["generationConfig"]["maxOutputTokens"])
+            return responses.pop(0)
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "AIzaSyTESTKEY"}), patch(
+            "backend.llm_manager._http_request", side_effect=fake_http_request
+        ):
+            ok, text, err = await mgr._invoke_single(
+                pid="google",
+                model="gemini-3-flash-preview",
+                prompt="Return json",
+                system_prompt="Be concise",
+                max_tokens=320,
+                temperature=0.2,
+                json_mode=True,
+            )
+
+        self.assertTrue(ok, f"Unexpected failure: {err}")
+        self.assertEqual(text, '{"ok": true}')
+        self.assertEqual(len(recorded_max_tokens), 2)
+        self.assertGreaterEqual(recorded_max_tokens[0], 1280)
+        self.assertGreaterEqual(recorded_max_tokens[1], 2560)
+
+    async def test_gemini_429_auto_fails_over_to_sibling_model(self):
+        mgr = SmartLLMManager()
+        mgr.ollama_enabled = False
+        mgr.providers["google"].api_key = "AIzaSyTESTKEY"
+        mgr.providers["google"].authenticated = True
+        mgr.providers["google"].enabled = True
+        mgr.providers["google"].selected_model = "gemini-3-flash-preview"
+
+        called_urls = []
+
+        async def fake_http_request(method, url, headers=None, json_body=None, timeout=45.0):
+            called_urls.append(url)
+            if "gemini-3-flash-preview:" in url:
+                return 429, {"error": {"message": "Quota exceeded"}}, "Quota exceeded"
+            return 200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "Recovered on sibling"}]}}]}, ""
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "AIzaSyTESTKEY"}), patch(
+            "backend.llm_manager._http_request", side_effect=fake_http_request
+        ):
+            ok, text, err = await mgr._invoke_single(
+                pid="google",
+                model="gemini-3-flash-preview",
+                prompt="Synthesize topic",
+                system_prompt="Concise",
+                max_tokens=400,
+                temperature=0.2,
+                json_mode=False,
+            )
+
+        self.assertTrue(ok, f"Unexpected failure: {err}")
+        self.assertEqual(text, "Recovered on sibling")
+        self.assertGreaterEqual(len(called_urls), 2)
+        self.assertIn("gemini-3.1-flash-lite-preview", called_urls[1])
+
     async def test_ollama_efficiency_ranking_and_companion_filtering(self):
         mgr = SmartLLMManager()
         mgr.sys_ram_gb = 16.0

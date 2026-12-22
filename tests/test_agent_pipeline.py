@@ -25,10 +25,40 @@ class AgentAndReproducibilityTests(unittest.TestCase):
         self.assertGreater(high_res["total_score"], min_res["total_score"])
 
     def test_17_part_dossier_structure(self):
+        sample_acad = [
+            {
+                "rrf_score": 0.031,
+                "keyword_overlap": 0.8,
+                "chunk": {
+                    "doc_id": "OA-1234",
+                    "title": "Empirical Studies on Machine Learning Generalization",
+                    "authors": "A. Researcher",
+                    "platform": "OpenAlex",
+                    "doi": "10.1000/ml.example",
+                    "url": "https://openalex.org/W1234",
+                    "text": "Generalization error depends on training distribution coverage.",
+                },
+            }
+        ]
+        sample_mkt = [
+            {
+                "rrf_score": 0.025,
+                "keyword_overlap": 0.7,
+                "chunk": {
+                    "doc_id": "LOCAL-01",
+                    "title": "Local Unlinked Corpus Note",
+                    "authors": "Lab Notes",
+                    "platform": "Custom Upload",
+                    "doi": "",
+                    "url": "",
+                    "text": "Internal benchmark note without external URL.",
+                },
+            }
+        ]
         full_md, sections = build_17_part_academic_dossier(
-            topic="Autonomous Multi-Agent Coordination",
-            acad_evidence=[],
-            mkt_evidence=[],
+            topic="Machine Learning Generalization",
+            acad_evidence=sample_acad,
+            mkt_evidence=sample_mkt,
             gaps=[],
             integrity_cards=[],
             audit_verdict={},
@@ -37,7 +67,12 @@ class AgentAndReproducibilityTests(unittest.TestCase):
             claims=[],
         )
         self.assertEqual(len(sections), 17)
-        self.assertGreater(len(full_md.split()), 9000)
+        self.assertIn("Machine Learning Generalization", full_md)
+        self.assertIn("[View Primary Source](https://openalex.org/W1234)", full_md)
+        self.assertNotIn("NVLink", full_md)
+        self.assertNotIn("Dr. Alex Mercer", full_md)
+        self.assertNotIn("https://doi.org/)", full_md)
+        self.assertNotIn("(https://arxiv.org)", full_md)
 
 
 if __name__ == "__main__":
