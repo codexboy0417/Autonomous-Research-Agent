@@ -885,6 +885,12 @@ class SmartLLMManager:
     # 3. Smart Manager Workload Balancer & Execution Engine
     # ─────────────────────────────────────────────────────────────────────────
 
+    def configured_pool_ids(self) -> List[str]:
+        return [
+            pid for pid, st in self.providers.items()
+            if st.enabled and st.authenticated and st.selected_model
+        ]
+
     def active_pool_ids(self) -> List[str]:
         now = time.time()
         return [
@@ -892,8 +898,15 @@ class SmartLLMManager:
             if st.enabled and st.authenticated and st.selected_model and st.cooldown_until <= now
         ]
 
+    def min_cooldown_remaining(self) -> float:
+        configured = self.configured_pool_ids()
+        if not configured:
+            return 0.0
+        now = time.time()
+        return min(max(0.0, self.providers[pid].cooldown_until - now) for pid in configured)
+
     def has_active_engine(self) -> bool:
-        return len(self.active_pool_ids()) > 0
+        return len(self.configured_pool_ids()) > 0
 
     def _score_candidate(self, pid: str, task_type: str, total_reqs_pool: int) -> Tuple[float, str]:
         st = self.providers[pid]
@@ -1008,10 +1021,14 @@ class SmartLLMManager:
         base_url = (st.custom_base_url or spec.base_url).rstrip("/")
 
         if spec.kind == "gemini":
-            def _gemini_payload():
+            def _is_thinking_gemini(mname: str) -> bool:
+                ml = mname.lower()
+                return ("2.5" in ml) or ("gemini-3" in ml) or ml.endswith("-latest") or ("1.5" not in ml and "1.0" not in ml)
+
+            def _gemini_payload(out_limit: int) -> Dict[str, Any]:
                 gen_cfg: Dict[str, Any] = {
                     "temperature": temperature,
-                    "maxOutputTokens": max_tokens,
+                    "maxOutputTokens": out_limit,
                 }
                 if json_mode:
                     gen_cfg["responseMimeType"] = "application/json"
@@ -1021,25 +1038,47 @@ class SmartLLMManager:
                     "generationConfig": gen_cfg,
                 }
 
-            body = _gemini_payload()
-            url = f"{base_url}/models/{model}:generateContent?key={api_key}"
-            status, data, raw = await _http_request("POST", url, json_body=body, timeout=45.0)
-            if status == 404 and "no longer available" in raw.lower() and model != spec.default_model:
-                model = spec.default_model
-                st.selected_model = model
-                self._save_preferences()
-                url = f"{base_url}/models/{model}:generateContent?key={api_key}"
-                status, data, raw = await _http_request("POST", url, json_body=body, timeout=45.0)
-            if status == 200:
-                cands = data.get("candidates") or []
-                if cands:
-                    parts = ((cands[0].get("content") or {}).get("parts")) or []
-                    text = "".join(p.get("text", "") for p in parts).strip()
+            candidate_models = [model] + [
+                m for m in (st.available_models or spec.curated_models)
+                if m != model and m not in {"gemini-2.5-flash", "gemini-2.5-pro"}
+            ]
+            last_status, last_data, last_raw = 0, {}, ""
+            for cand_idx, cand_model in enumerate(candidate_models[:3]):
+                is_thinking_model = _is_thinking_gemini(cand_model)
+                eff_tokens = max(max_tokens, max_tokens + 768, 1280) if is_thinking_model else max_tokens
+                eff_tokens = min(8192, eff_tokens)
+                url = f"{base_url}/models/{cand_model}:generateContent?key={api_key}"
+                status, data, raw = await _http_request("POST", url, json_body=_gemini_payload(eff_tokens), timeout=45.0)
+                if status == 404 and "no longer available" in raw.lower():
+                    continue
+                if status == 429 and cand_idx + 1 < len(candidate_models[:3]):
+                    last_status, last_data, last_raw = status, data, raw
+                    continue
+
+                if status == 200:
+                    cands = data.get("candidates") or []
+                    parts = ((cands[0].get("content") or {}).get("parts")) or [] if cands else []
+                    text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                    if not text and is_thinking_model and eff_tokens < 4096:
+                        status, data, raw = await _http_request(
+                            "POST", url, json_body=_gemini_payload(min(8192, max(eff_tokens * 2, 2560))), timeout=45.0
+                        )
+                        if status == 200:
+                            cands = data.get("candidates") or []
+                            parts = ((cands[0].get("content") or {}).get("parts")) or [] if cands else []
+                            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
                     if text:
+                        if cand_model != model:
+                            st.last_check_note = f"Auto-switched to {cand_model} after {model} HTTP {last_status or 404}"
                         return True, text, ""
-                return False, "", "Empty Gemini candidate"
-            err = ((data.get("error") or {}).get("message")) or raw[:180]
-            return False, "", f"HTTP {status}: {err}"
+                    finish_reason = (cands[0].get("finishReason") if cands else "") or "none"
+                    return False, "", f"Empty Gemini candidate (finishReason={finish_reason})"
+
+                last_status, last_data, last_raw = status, data, raw
+                break
+
+            err = ((last_data.get("error") or {}).get("message")) or last_raw[:180]
+            return False, "", f"HTTP {last_status}: {err}"
 
         # OpenAI-compatible: Groq, OpenAI, OpenRouter
         headers = {"Authorization": f"Bearer {api_key}"}
@@ -1134,7 +1173,7 @@ class SmartLLMManager:
                     else:
                         st.failure_count += 1
                         st.last_error = err
-                        cooldown_secs = 30.0 if "429" in err or "rate" in err.lower() else 12.0
+                        cooldown_secs = 15.0 if "429" in err or "rate" in err.lower() else 12.0
                         st.cooldown_until = time.time() + cooldown_secs
                         errors.append(f"{pid}: {err}")
                 except Exception as exc:

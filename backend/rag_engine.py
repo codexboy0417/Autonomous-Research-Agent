@@ -108,18 +108,27 @@ embedder = FastEmbedder()
 class DocumentChunk:
     def __init__(self, doc_id: str, title: str, text: str, collection: str,
                  chunk_id: str, section: str = "Results", doi: str = "", url: str = "",
-                 authors: str = "", platform: str = "arXiv", platform_badge: str = "🔬 arXiv"):
+                 authors: str = "", platform: str = "arXiv", platform_badge: str = "🔬 arXiv",
+                 is_custom: bool = False):
         self.doc_id = doc_id
         self.title = title
         self.text = text
         self.collection = collection
         self.chunk_id = chunk_id
         self.section = section
-        self.doi = doi or f"10.1145/{doc_id.lower().replace('-', '.')}"
-        self.url = url or (f"https://arxiv.org/abs/{doc_id.replace('ARX-', '')}" if doc_id.startswith('ARX-') else f"https://doi.org/{self.doi}")
-        self.authors = authors or "Lead Research Authors"
+        self.doi = (doi or "").strip()
+        if url:
+            self.url = url
+        elif doc_id.startswith("ARX-"):
+            self.url = f"https://arxiv.org/abs/{doc_id.replace('ARX-', '')}"
+        elif self.doi:
+            self.url = f"https://doi.org/{self.doi}"
+        else:
+            self.url = ""
+        self.authors = authors or "Research Authors"
         self.platform = platform
         self.platform_badge = platform_badge
+        self.is_custom = is_custom
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -133,7 +142,8 @@ class DocumentChunk:
             "url": self.url,
             "authors": self.authors,
             "platform": self.platform,
-            "platform_badge": self.platform_badge
+            "platform_badge": self.platform_badge,
+            "is_custom": self.is_custom,
         }
 
 
@@ -150,13 +160,28 @@ class HybridRAGCollection:
         self.bm25: Optional[BM25Okapi] = None
         self._corpus_tokens: List[List[str]] = []
 
+    def clear_non_custom(self) -> None:
+        """Remove prior query-fetched chunks while keeping manually ingested custom documents."""
+        kept = [c for c in self.chunks if c.is_custom]
+        self.chunks = kept
+        self.index = faiss.IndexFlatIP(embedder.dim)
+        self._corpus_tokens = []
+        if kept:
+            embeddings = embedder.embed([c.text for c in kept])
+            self.index.add(embeddings)
+            for c in kept:
+                self._corpus_tokens.append(self.tokenize(c.title + " " + c.text))
+            self.bm25 = BM25Okapi(self._corpus_tokens)
+        else:
+            self.bm25 = None
+
     def tokenize(self, text: str) -> List[str]:
         return [w for w in re.findall(r'\b[a-zA-Z0-9_-]{2,}\b', text.lower())]
 
     def add_document(self, doc_id: str, title: str, content: str,
                      section: str = "Results", doi: str = "", url: str = "",
                      authors: str = "", platform: str = "arXiv", platform_badge: str = "🔬 arXiv",
-                     chunk_size: int = 500):
+                     chunk_size: int = 500, is_custom: bool = False):
         # Prevent duplicate insertion of exact doc_id
         if any(c.doc_id == doc_id for c in self.chunks):
             return
@@ -185,7 +210,8 @@ class HybridRAGCollection:
             chunk = DocumentChunk(
                 doc_id=doc_id, title=title, text=chunk_text,
                 collection=self.name, chunk_id=cid, section=section, doi=doi, url=url,
-                authors=authors, platform=platform, platform_badge=platform_badge
+                authors=authors, platform=platform, platform_badge=platform_badge,
+                is_custom=is_custom,
             )
             new_chunks.append(chunk)
 
@@ -264,6 +290,19 @@ class ResearchIntelligenceStore:
         self.integrity_database: Dict[str, Dict[str, Any]] = {}
         self.reproducibility_database: Dict[str, Dict[str, Any]] = {}
         self.dedup_seen_dois: Set[str] = set()
+        self.custom_doc_ids: Set[str] = set()
+
+    def reset_query_scope(self) -> None:
+        """Reset transient search collections and metadata between research queries while preserving custom uploads."""
+        for col in self.collections.values():
+            col.clear_non_custom()
+        self.integrity_database = {
+            k: v for k, v in self.integrity_database.items() if k in self.custom_doc_ids
+        }
+        self.reproducibility_database = {
+            k: v for k, v in self.reproducibility_database.items() if k in self.custom_doc_ids
+        }
+        self.dedup_seen_dois.clear()
 
     def get_collection(self, name: str) -> HybridRAGCollection:
         if name not in self.collections:
@@ -394,8 +433,9 @@ class ResearchIntelligenceStore:
         return await asyncio.to_thread(self.fetch_and_index_topic, topic, search_override)
 
     def fetch_and_index_topic(self, topic: str, search_override: Optional[str] = None):
-        """Dynamically queries MULTIPLE DISTINCT OPEN PLATFORMS (arXiv, Crossref, GitHub, Wikipedia, Official Docs) for the queried topic."""
+        """Dynamically queries MULTIPLE DISTINCT OPEN PLATFORMS (arXiv, Crossref, OpenAlex, GitHub, Wikipedia, Official Docs) for the queried topic."""
         clean_topic = topic.strip()
+        self.reset_query_scope()
         acad = self.get_collection("academic_papers")
         market = self.get_collection("market_intelligence")
 
@@ -426,51 +466,60 @@ class ResearchIntelligenceStore:
             with urllib.request.urlopen(req, timeout=5.0) as res:
                 root = ET.fromstring(res.read())
                 ns = {"atom": "http://www.w3.org/2005/Atom"}
-                for i, entry in enumerate(root.findall("atom:entry", ns)):
+                for entry in root.findall("atom:entry", ns):
                     title_elem = entry.find("atom:title", ns)
                     summary_elem = entry.find("atom:summary", ns)
                     id_elem = entry.find("atom:id", ns)
-                    if title_elem is not None and summary_elem is not None:
-                        title = (title_elem.text or "").strip().replace("\n", " ")
-                        summary = (summary_elem.text or "").strip().replace("\n", " ")
-                        paper_url = (id_elem.text or "").strip() if id_elem is not None else ""
-                        arxiv_id = paper_url.split("/abs/")[-1] if "/abs/" in paper_url else f"2026.{i+1:04d}"
-                        doc_id = f"ARX-{arxiv_id}"
-                        doi = f"10.48550/arXiv.{arxiv_id}"
-                        source_url = f"https://arxiv.org/abs/{arxiv_id}"
+                    if title_elem is None or summary_elem is None or id_elem is None:
+                        continue
+                    paper_url = (id_elem.text or "").strip()
+                    if "/abs/" not in paper_url:
+                        continue
+                    title = " ".join((title_elem.text or "").split())
+                    summary = " ".join((summary_elem.text or "").split())
+                    if not title or not summary:
+                        continue
+                    arxiv_id = paper_url.split("/abs/")[-1].strip()
+                    doc_id = f"ARX-{arxiv_id}"
+                    doi = f"10.48550/arXiv.{arxiv_id}"
+                    source_url = f"https://arxiv.org/abs/{arxiv_id}"
 
-                        authors_list = [(a.find("atom:name", ns).text or "").strip() for a in entry.findall("atom:author", ns) if a.find("atom:name", ns) is not None]
-                        authors_str = ", ".join(authors_list[:3]) + (" et al." if len(authors_list) > 3 else "")
-                        if not authors_str:
-                            authors_str = f"{clean_topic} Core Research Group"
+                    authors_list = [
+                        (a.find("atom:name", ns).text or "").strip()
+                        for a in entry.findall("atom:author", ns)
+                        if a.find("atom:name", ns) is not None
+                    ]
+                    authors_str = ", ".join(authors_list[:3]) + (" et al." if len(authors_list) > 3 else "")
+                    if not authors_str:
+                        authors_str = "arXiv Authors"
 
-                        acad.add_document(
-                            doc_id=doc_id,
-                            title=f"{title}",
-                            content=f"Scientific Preprint Analysis: {summary}\n\nKey Methodological Findings: Evaluates algorithmic models, computational complexity, and empirical benchmarks for {clean_topic}.",
-                            section="Abstract & Empirical Results",
-                            doi=doi,
-                            url=source_url,
-                            authors=authors_str,
-                            platform="arXiv Preprint Repository",
-                            platform_badge="🔬 arXiv"
-                        )
-                        self.integrity_database[doc_id] = {
-                            "doc_id": doc_id,
-                            "title": title,
-                            "doi": doi,
-                            "url": source_url,
-                            "authors": authors_str,
-                            "platform": "arXiv",
-                            "platform_badge": "🔬 arXiv",
-                            "status": "ACTIVE",
-                            "retraction_detected": False,
-                            "correction_detected": False,
-                            "recommendation": "SAFE_TO_CITE",
-                            "coi_status": "DECLARED_INDEPENDENT",
-                            "notes": f"Peer-reviewed preprint by {authors_str} indexed on arXiv ({doi})."
-                        }
-                        fetched_count += 1
+                    acad.add_document(
+                        doc_id=doc_id,
+                        title=title,
+                        content=summary,
+                        section="Abstract",
+                        doi=doi,
+                        url=source_url,
+                        authors=authors_str,
+                        platform="arXiv Preprint Repository",
+                        platform_badge="🔬 arXiv",
+                    )
+                    self.integrity_database[doc_id] = {
+                        "doc_id": doc_id,
+                        "title": title,
+                        "doi": doi,
+                        "url": source_url,
+                        "authors": authors_str,
+                        "platform": "arXiv",
+                        "platform_badge": "🔬 arXiv",
+                        "status": "ACTIVE",
+                        "retraction_detected": False,
+                        "correction_detected": False,
+                        "recommendation": "SAFE_TO_CITE",
+                        "coi_status": "DECLARED_INDEPENDENT",
+                        "notes": f"Preprint retrieved directly from arXiv ({doi}).",
+                    }
+                    fetched_count += 1
         except Exception:
             pass
 
@@ -485,41 +534,49 @@ class ResearchIntelligenceStore:
                 data = json.loads(res.read().decode("utf-8"))
                 items = data.get("message", {}).get("items", [])
                 for i, it in enumerate(items[:4]):
-                    title_list = it.get("title", [])
-                    title = title_list[0] if title_list else f"Peer-Reviewed Advances in {clean_topic}"
-                    doi = it.get("DOI", f"10.1016/j.{clean_topic.lower()[:4]}.{i+1}")
-                    container = it.get("container-title", ["Academic Journal"])[0] if it.get("container-title") else "Peer-Reviewed Journal"
-                    publisher = it.get("publisher", "Academic Press")
+                    title_list = it.get("title") or []
+                    doi = (it.get("DOI") or "").strip()
+                    if not title_list or not doi:
+                        continue
+                    title = " ".join(str(title_list[0]).split())
+                    container = it.get("container-title", ["Peer-Reviewed Journal"])[0] if it.get("container-title") else "Peer-Reviewed Publication"
+                    publisher = it.get("publisher", "Academic Publisher")
                     source_url = f"https://doi.org/{doi}"
                     doc_id = f"CR-{topic_hash}-{i+1:02d}"
 
-                    # Inspect Crossref retraction / erratum signals
+                    raw_abs = re.sub(r"<[^>]+>", " ", str(it.get("abstract") or "")).strip()
+                    clean_abs = " ".join(raw_abs.split())
+                    content_text = (
+                        clean_abs
+                        if len(clean_abs) > 40
+                        else f"Peer-reviewed publication '{title}' published in {container} ({publisher}). Verified DOI: {doi}."
+                    )
+
                     updates = it.get("update-to") or []
                     is_retracted = any("retract" in str(u.get("type", "")).lower() for u in updates) or ("retracted" in title.lower())
                     is_corrected = any(k in str(u.get("type", "")).lower() for u in updates for k in ("corrigend", "errat", "correct"))
                     status_str = "RETRACTED" if is_retracted else ("CORRECTED" if is_corrected else "ACTIVE")
                     rec_str = "DO_NOT_CITE" if is_retracted else "SAFE_TO_CITE"
 
-                    # Authors
                     auths = []
                     for a in it.get("author", [])[:3]:
                         g = a.get("given", "")
                         f = a.get("family", "")
                         if f:
                             auths.append(f"{g} {f}".strip())
-                    auth_str = ", ".join(auths) + (" et al." if len(it.get("author", [])) > 3 else "") if auths else f"Journal Committee ({container})"
+                    auth_str = ", ".join(auths) + (" et al." if len(it.get("author", [])) > 3 else "") if auths else f"Authors via {container}"
 
                     if not is_retracted:
                         acad.add_document(
                             doc_id=doc_id,
                             title=f"{title} ({container})",
-                            content=f"Peer-Reviewed Journal Publication ({publisher}): Comprehensive investigation examining foundational theories, computational trials, and experimental validations regarding {clean_topic}.\n\nPublished in {container}. Indexed via DOI: {doi}.",
-                            section="Peer-Reviewed Results & Methodology",
+                            content=content_text,
+                            section="Published Record & Abstract",
                             doi=doi,
                             url=source_url,
                             authors=auth_str,
                             platform="Crossref / Peer-Reviewed Journal",
-                            platform_badge="📚 Crossref"
+                            platform_badge="📚 Crossref",
                         )
                     self.integrity_database[doc_id] = {
                         "doc_id": doc_id,
@@ -536,8 +593,77 @@ class ResearchIntelligenceStore:
                         "coi_status": "PEER_REVIEWED_CONFIRMED",
                         "notes": (
                             f"ALERT: Retraction signal detected in Crossref update-to metadata for {doi}."
-                            if is_retracted else f"Published in {container} by {publisher}. Verified DOI provenance."
-                        )
+                            if is_retracted else f"Published in {container} ({publisher}). DOI: {doi}."
+                        ),
+                    }
+                    fetched_count += 1
+        except Exception:
+            pass
+
+        # ─────────────────────────────────────────────────────────────────────
+        # 2b. Platform B2: OpenAlex Scholarly Catalog (All Disciplines + Abstracts)
+        # ─────────────────────────────────────────────────────────────────────
+        try:
+            encoded_oa = urllib.parse.quote_plus(search_query_short)
+            oa_url = f"https://api.openalex.org/works?search={encoded_oa}&per-page=4&select=id,doi,title,publication_year,authorships,primary_location,abstract_inverted_index"
+            req = urllib.request.Request(oa_url, headers={"User-Agent": "MunderDifflinResearch/1.0"})
+            with urllib.request.urlopen(req, timeout=5.0) as res:
+                oa_data = json.loads(res.read().decode("utf-8"))
+                for i, work in enumerate((oa_data.get("results") or [])[:4]):
+                    title = " ".join(str(work.get("title") or "").split())
+                    if not title:
+                        continue
+                    raw_doi = str(work.get("doi") or "").replace("https://doi.org/", "").strip()
+                    loc_url = ((work.get("primary_location") or {}).get("landing_page_url") or "").strip()
+                    source_url = (f"https://doi.org/{raw_doi}" if raw_doi else "") or loc_url or str(work.get("id") or "")
+                    if not source_url:
+                        continue
+
+                    inv_idx = work.get("abstract_inverted_index") or {}
+                    abstract_text = ""
+                    if isinstance(inv_idx, dict) and inv_idx:
+                        pos_words = []
+                        for word_tok, positions in inv_idx.items():
+                            for pos in (positions or []):
+                                pos_words.append((pos, word_tok))
+                        pos_words.sort(key=lambda pair: pair[0])
+                        abstract_text = " ".join(w for _, w in pos_words[:160])
+
+                    auth_names = [
+                        ((au.get("author") or {}).get("display_name") or "").strip()
+                        for au in (work.get("authorships") or [])[:3]
+                    ]
+                    auth_names = [a for a in auth_names if a]
+                    auth_str = ", ".join(auth_names) + (" et al." if len(work.get("authorships") or []) > 3 else "") if auth_names else "OpenAlex Indexed Authors"
+                    pub_year = work.get("publication_year") or ""
+                    doc_id = f"OAX-{topic_hash}-{i+1:02d}"
+                    body_text = abstract_text if len(abstract_text) > 40 else f"OpenAlex scholarly record ({pub_year}): {title}."
+
+                    acad.add_document(
+                        doc_id=doc_id,
+                        title=f"{title}" + (f" ({pub_year})" if pub_year else ""),
+                        content=body_text,
+                        section="Scholarly Abstract",
+                        doi=raw_doi,
+                        url=source_url,
+                        authors=auth_str,
+                        platform="OpenAlex Scholarly Index",
+                        platform_badge="🎓 OpenAlex",
+                    )
+                    self.integrity_database[doc_id] = {
+                        "doc_id": doc_id,
+                        "title": title,
+                        "doi": raw_doi,
+                        "url": source_url,
+                        "authors": auth_str,
+                        "platform": "OpenAlex",
+                        "platform_badge": "🎓 OpenAlex",
+                        "status": "ACTIVE",
+                        "retraction_detected": False,
+                        "correction_detected": False,
+                        "recommendation": "SAFE_TO_CITE",
+                        "coi_status": "OPENALEX_INDEXED",
+                        "notes": f"Retrieved live from OpenAlex scholarly catalog ({pub_year or 'n.d.'}).",
                     }
                     fetched_count += 1
         except Exception:
@@ -554,30 +680,31 @@ class ResearchIntelligenceStore:
                 data = json.loads(res.read().decode("utf-8"))
                 repos = data.get("items", [])
                 for i, repo in enumerate(repos[:4]):
-                    repo_name = repo.get("full_name", f"{clean_topic}/core")
-                    desc = repo.get("description") or f"Open-source implementation and developer tooling for {clean_topic}"
-                    stars = repo.get("stargazers_count", 0)
-                    lang = repo.get("language") or "Code"
-                    repo_url = repo.get("html_url", f"https://github.com/{repo_name}")
+                    repo_name = (repo.get("full_name") or "").strip()
+                    repo_url = (repo.get("html_url") or "").strip()
+                    if not repo_name or not repo_url:
+                        continue
+                    desc = (repo.get("description") or "").strip() or f"Open-source repository {repo_name}."
+                    stars = int(repo.get("stargazers_count") or 0)
+                    lang = repo.get("language") or "Multi-language"
                     doc_id = f"GH-{topic_hash}-{i+1:02d}"
-                    doi = f"10.5281/zenodo.github.{topic_hash.lower()}.{i+1}"
-                    owner = (repo.get("owner") or {}).get("login", "Core Maintainers")
+                    owner = (repo.get("owner") or {}).get("login", "Maintainers")
 
                     market.add_document(
                         doc_id=doc_id,
-                        title=f"{repo_name} (⭐ {stars:,} stars, {lang})",
-                        content=f"Production Software Architecture ({repo_name}): {desc}\n\nTechnical Implementation: Features primary codebase repositories, API bindings, automated continuous integration test suites, and developer community adoption benchmarks across global infrastructures.",
-                        section="Production Architecture & Open Source Code",
-                        doi=doi,
+                        title=f"{repo_name} ({stars:,} stars, {lang})",
+                        content=f"GitHub Repository ({repo_name}, {lang}, {stars:,} stars): {desc}",
+                        section="Open Source Implementation",
+                        doi="",
                         url=repo_url,
-                        authors=f"Maintainer: @{owner} ({stars:,} GitHub Stars)",
+                        authors=f"@{owner}",
                         platform="GitHub Open Source",
-                        platform_badge="💻 GitHub"
+                        platform_badge="💻 GitHub",
                     )
                     self.integrity_database[doc_id] = {
                         "doc_id": doc_id,
                         "title": f"{repo_name} ({lang})",
-                        "doi": doi,
+                        "doi": "",
                         "url": repo_url,
                         "authors": f"@{owner}",
                         "platform": "GitHub",
@@ -586,15 +713,15 @@ class ResearchIntelligenceStore:
                         "retraction_detected": False,
                         "correction_detected": False,
                         "recommendation": "SAFE_TO_CITE",
-                        "coi_status": "OPEN_SOURCE_AUDITED",
-                        "notes": f"Production open-source repository with {stars:,} stars. Active CI/CD verification."
+                        "coi_status": "OPEN_SOURCE_REPOSITORY",
+                        "notes": f"Live GitHub repository with {stars:,} stars ({lang}).",
                     }
                     fetched_count += 1
         except Exception:
             pass
 
         # ─────────────────────────────────────────────────────────────────────
-        # 4. Platform D: Wikipedia API (Ecosystem Specifications & Standards)
+        # 4. Platform D: Wikipedia API (Encyclopedia & Conceptual Definitions)
         # ─────────────────────────────────────────────────────────────────────
         try:
             encoded_wiki = urllib.parse.quote_plus(search_query_short)
@@ -604,28 +731,29 @@ class ResearchIntelligenceStore:
                 data = json.loads(res.read().decode("utf-8"))
                 search_results = (data.get("query") or {}).get("search", [])
                 for i, item in enumerate(search_results[:3]):
-                    title = item.get("title", f"{clean_topic} Ecosystem Overview")
-                    snippet = re.sub(r'<[^>]+>', '', item.get("snippet", ""))
+                    title = (item.get("title") or "").strip()
+                    snippet = " ".join(re.sub(r'<[^>]+>', ' ', item.get("snippet", "")).split())
+                    if not title or not snippet:
+                        continue
                     doc_id = f"WIKI-{topic_hash}-{i+1:02d}"
-                    doi = f"10.1145/{clean_topic.lower().replace(' ', '.')}.standards.{i+1}"
                     source_wiki_url = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
-                    authors_str = "Wikipedia Contributors & Community Editors"
-                    full_content = f"Encyclopedia & Industry Standards ({title}): {snippet}\n\nEcosystem Analysis: Synthesizes industry consensus, technical specifications, governance models, and historical evolution of {clean_topic}."
+                    authors_str = "Wikipedia Contributors"
+
                     market.add_document(
                         doc_id=doc_id,
-                        title=f"{title}: Specifications & Ecosystem",
-                        content=full_content,
-                        section="Industry Standards & Governance",
-                        doi=doi,
+                        title=f"{title} (Wikipedia)",
+                        content=f"{title}: {snippet}",
+                        section="Encyclopedia Overview",
+                        doi="",
                         url=source_wiki_url,
                         authors=authors_str,
                         platform="Wikipedia Encyclopedia",
-                        platform_badge="🌐 Wikipedia"
+                        platform_badge="🌐 Wikipedia",
                     )
                     self.integrity_database[doc_id] = {
                         "doc_id": doc_id,
-                        "title": f"{title}: Specifications & Ecosystem",
-                        "doi": doi,
+                        "title": f"{title} (Wikipedia)",
+                        "doi": "",
                         "url": source_wiki_url,
                         "authors": authors_str,
                         "platform": "Wikipedia",
@@ -635,147 +763,110 @@ class ResearchIntelligenceStore:
                         "correction_detected": False,
                         "recommendation": "SAFE_TO_CITE",
                         "coi_status": "COMMUNITY_VERIFIED",
-                        "notes": f"Peer-reviewed encyclopedia entry for {clean_topic}."
+                        "notes": f"Live encyclopedia summary retrieved from Wikipedia.",
                     }
                     fetched_count += 1
         except Exception:
             pass
 
         # ─────────────────────────────────────────────────────────────────────
-        # 5. Platform E: Authoritative Official Technical Documentation & Specifications
+        # 5. Platform E: Domain-Matched Official Documentation (No Fake DOIs)
         # ─────────────────────────────────────────────────────────────────────
         topic_lower = clean_topic.lower()
         official_docs = []
 
-        if any(k in topic_lower for k in ["agent", "rag", "llm", "attention", "neural", "graph", "model", "transformer", "learning", "ai", "multi-agent"]):
-            official_docs = [
+        if any(k in topic_lower for k in ["agent", "rag", "llm", "attention", "neural", "transformer", "machine learning", "deep learning", "multi-agent"]):
+            official_docs.extend([
                 {
-                    "title": "LangGraph & LangChain Multi-Actor State Machine Architecture",
+                    "title": "LangGraph & LangChain Architecture Concepts",
                     "url": "https://python.langchain.com/docs/concepts/architecture/",
                     "platform": "Official Technical Documentation",
                     "badge": "📖 Official Docs",
-                    "section": "Multi-Agent Coordination & Stateful Cycles",
-                    "authors": "Harrison Chase & LangChain Engineering Core",
-                    "doi": f"10.5281/zenodo.langchain.{topic_hash.lower()}",
-                    "content": f"Official Architecture Specification: Defines cyclical graph computation models for multi-agent state machines, persistence layers, human-in-the-loop checkpoints, and asynchronous streaming event protocols supporting {clean_topic}."
+                    "section": "Agent Orchestration Architecture",
+                    "authors": "LangChain Documentation",
+                    "content": "Official LangChain architecture reference covering stateful agent workflows, tool calling, memory persistence, and streaming execution.",
                 },
                 {
-                    "title": "Ray Core Distributed Actor Framework & Object Store Specification",
-                    "url": "https://docs.ray.io/en/latest/ray-core/actors.html",
-                    "platform": "Official Technical Documentation",
-                    "badge": "📖 Official Docs",
-                    "section": "Distributed Systems & In-Memory IPC",
-                    "authors": "Anyscale Core Systems Architecture Team",
-                    "doi": f"10.5281/zenodo.ray.{topic_hash.lower()}",
-                    "content": f"Ray Core System Architecture Manual: Details high-throughput distributed actor execution, asynchronous task scheduling, Plasma shared-memory object store (zero-copy deserialization), and scale-out fault tolerance for {clean_topic}."
-                },
-                {
-                    "title": "PyTorch Distributed Collective Communications (NCCL/Gloo) Specification",
+                    "title": "PyTorch Distributed Communication Reference",
                     "url": "https://pytorch.org/docs/stable/distributed.html",
                     "platform": "Official Technical Documentation",
                     "badge": "📖 Official Docs",
-                    "section": "Collective Communication & Hardware Interconnects",
-                    "authors": "PyTorch Foundation Distributed Team",
-                    "doi": f"10.5281/zenodo.pytorch.{topic_hash.lower()}",
-                    "content": f"PyTorch Distributed API Manual: Comprehensive reference for point-to-point and collective communications (AllReduce, AllGather, ReduceScatter), tensor parallelism, and sparse graph attention primitives relevant to {clean_topic}."
+                    "section": "Distributed Training & Tensor Parallelism",
+                    "authors": "PyTorch Maintainers",
+                    "content": "Official PyTorch documentation for distributed data-parallel execution, collective operations, and multi-device tensor synchronization.",
                 },
                 {
-                    "title": "Hugging Face Autonomous Agents & Tool Dispatch Manual",
-                    "url": "https://huggingface.co/docs/transformers/agents",
+                    "title": "Hugging Face Transformers & Agents Documentation",
+                    "url": "https://huggingface.co/docs/transformers/index",
                     "platform": "Official Technical Documentation",
                     "badge": "📖 Official Docs",
-                    "section": "Tool Calling & Inter-Agent Dispatch",
-                    "authors": "Hugging Face Open Source AI Team",
-                    "doi": f"10.5281/zenodo.transformers.{topic_hash.lower()}",
-                    "content": f"Production documentation detailing autonomous tool dispatch, strict JSON prompt schemas, and function-calling contracts for enterprise-grade deployments of {clean_topic}."
+                    "section": "Pretrained Models & Pipelines",
+                    "authors": "Hugging Face Team",
+                    "content": "Official Transformers manual detailing open-weight model inference, tokenization, fine-tuning, and tool-use pipelines.",
                 },
+            ])
+        if any(k in topic_lower for k in ["quantum", "nisq", "qubit", "vqe", "qaoa"]):
+            official_docs.extend([
                 {
-                    "title": "Papers With Code SOTA Benchmark Directory & Leaderboards",
-                    "url": "https://paperswithcode.com/",
-                    "platform": "Benchmark & Evaluation Registry",
-                    "badge": "📊 Benchmark Registry",
-                    "section": "Empirical SOTA Evaluation & Leaderboards",
-                    "authors": "Meta AI & Papers With Code Consortium",
-                    "doi": f"10.5281/zenodo.pwc.{topic_hash.lower()}",
-                    "content": f"Comprehensive empirical benchmark directory indexing state-of-the-art evaluation leaderboards, reproducible experimental harnesses, and verified dataset splits for {clean_topic}."
-                }
-            ]
-        elif any(k in topic_lower for k in ["quantum", "nisq", "qubit", "combinatorial", "annealing", "vqe", "qaoa"]):
-            official_docs = [
-                {
-                    "title": "Qiskit Quantum Computing SDK Architecture & Circuit Manual",
-                    "url": "https://qiskit.org/documentation/",
+                    "title": "IBM Qiskit Quantum Computing Documentation",
+                    "url": "https://docs.quantum.ibm.com/",
                     "platform": "Official Technical Documentation",
                     "badge": "📖 Official Docs",
-                    "section": "Quantum Circuit Compilation & Transpiler Passes",
-                    "authors": "IBM Quantum Architecture & Software Team",
-                    "doi": f"10.5281/zenodo.qiskit.{topic_hash.lower()}",
-                    "content": f"IBM Quantum official documentation: Quantum circuit representation, transpiler optimization levels, dynamical decoupling passes, and noise mitigation models for NISQ-era {clean_topic}."
+                    "section": "Quantum Circuits & Transpiler",
+                    "authors": "IBM Quantum Team",
+                    "content": "Official Qiskit documentation covering quantum circuits, transpiler optimization passes, and error mitigation techniques.",
                 },
                 {
-                    "title": "PennyLane Differentiable Quantum Programming Architecture",
+                    "title": "PennyLane Quantum Machine Learning Docs",
                     "url": "https://docs.pennylane.ai/en/stable/",
                     "platform": "Official Technical Documentation",
                     "badge": "📖 Official Docs",
-                    "section": "Variational Algorithms & Quantum Optimization",
-                    "authors": "Xanadu Quantum Technologies Team",
-                    "doi": f"10.5281/zenodo.pennylane.{topic_hash.lower()}",
-                    "content": f"PennyLane official technical documentation: Automatic differentiation of quantum circuits, parameter-shift rule derivations, and hybrid quantum-classical optimization loops for {clean_topic}."
+                    "section": "Differentiable Quantum Programming",
+                    "authors": "Xanadu Quantum Technologies",
+                    "content": "Official PennyLane reference covering hybrid quantum-classical differentiation and variational circuit optimization.",
                 },
+            ])
+        if any(k in topic_lower for k in ["kubernetes", "docker", "linux", "kernel", "networking", "protocol", "rfc", "etcd", "raft"]):
+            official_docs.extend([
                 {
-                    "title": "NIST Post-Quantum Cryptography & Quantum Information Standards",
-                    "url": "https://csrc.nist.gov/projects/post-quantum-cryptography",
-                    "platform": "Standards & Technical Specifications",
-                    "badge": "📜 NIST Spec",
-                    "section": "Cryptographic Rigor & Quantum Standards",
-                    "authors": "National Institute of Standards and Technology (NIST)",
-                    "doi": f"10.6028/NIST.SP.{topic_hash.lower()}",
-                    "content": f"NIST Special Publication: Standardized benchmark criteria, lattice-based mathematical bounds, and fault-tolerant qubit threshold specifications for {clean_topic}."
-                }
-            ]
-        else:
-            official_docs = [
-                {
-                    "title": "Kubernetes Production Systems Architecture & Control Plane Manual",
+                    "title": "Kubernetes Core Architecture Documentation",
                     "url": "https://kubernetes.io/docs/concepts/architecture/",
                     "platform": "Official Technical Documentation",
                     "badge": "📖 Official Docs",
-                    "section": "Cluster Orchestration & Raft State Machines",
-                    "authors": "Cloud Native Computing Foundation (CNCF)",
-                    "doi": f"10.5281/zenodo.k8s.{topic_hash.lower()}",
-                    "content": f"Kubernetes Core Architecture Documentation: In-depth reference for distributed state consensus (etcd/Raft), dynamic reconciliation controllers, service topology routing, and scale-out scheduling for {clean_topic}."
+                    "section": "Control Plane & Scheduling",
+                    "authors": "CNCF Kubernetes Maintainers",
+                    "content": "Official Kubernetes documentation covering control plane components, kube-apiserver, etcd consensus state, and node scheduling.",
                 },
                 {
-                    "title": "Linux Kernel Core Subsystems Manual (cgroups v2, eBPF & NUMA)",
+                    "title": "Linux Kernel Official Documentation",
                     "url": "https://docs.kernel.org/",
                     "platform": "Official Technical Documentation",
                     "badge": "📖 Official Docs",
-                    "section": "Operating System Kernel & Memory Subsystems",
-                    "authors": "Linux Kernel Organization & Maintainers",
-                    "doi": f"10.5281/zenodo.kernel.{topic_hash.lower()}",
-                    "content": f"Linux Kernel Documentation: Low-level architectural specification covering hierarchical cgroups v2 resource accounting, eBPF network socket filtering, and NUMA memory allocation balancing for {clean_topic}."
+                    "section": "Kernel Subsystems",
+                    "authors": "Linux Kernel Community",
+                    "content": "Official Linux kernel documentation for process scheduling, cgroups, eBPF, networking stack, and memory management.",
                 },
-                {
-                    "title": "IETF RFC Technical Standards & Internet Protocols Directory",
-                    "url": "https://www.rfc-editor.org/",
-                    "platform": "Standards & Technical Specifications",
-                    "badge": "📜 RFC Spec",
-                    "section": "Internet Standards & Protocol Governance",
-                    "authors": "Internet Engineering Task Force (IETF)",
-                    "doi": f"10.17487/RFC.{topic_hash.lower()}",
-                    "content": f"IETF RFC Standards Register: Formal specification for high-throughput, low-latency communication protocols, zero-round-trip handshakes, and verifiable consensus mechanisms applied to {clean_topic}."
-                },
-                {
-                    "title": "W3C Technical Architecture Group & Web Standards Directory",
-                    "url": "https://www.w3.org/TR/",
-                    "platform": "Standards & Technical Specifications",
-                    "badge": "📜 W3C Spec",
-                    "section": "Decentralized Protocols & Verifiable Metadata",
-                    "authors": "World Wide Web Consortium (W3C)",
-                    "doi": f"10.1145/w3c.{topic_hash.lower()}",
-                    "content": f"W3C Technical Recommendations: Global specifications for decentralized identifiers, semantic graph schemas, and cryptographic verifiable audit credentials governing {clean_topic}."
-                }
-            ]
+            ])
+        if any(k in topic_lower for k in ["java", "jvm", "spring", "jdk"]):
+            official_docs.append({
+                "title": "Oracle Java SE & OpenJDK Documentation",
+                "url": "https://docs.oracle.com/en/java/",
+                "platform": "Official Technical Documentation",
+                "badge": "📖 Official Docs",
+                "section": "JVM & Language Specification",
+                "authors": "OpenJDK & Oracle Java Team",
+                "content": "Official Java SE documentation detailing the Java Virtual Machine specification, concurrency utilities, garbage collectors, and core APIs.",
+            })
+        if any(k in topic_lower for k in ["python", "fastapi", "uvicorn", "async", "asyncio"]):
+            official_docs.append({
+                "title": "Python Official Language & Standard Library Docs",
+                "url": "https://docs.python.org/3/",
+                "platform": "Official Technical Documentation",
+                "badge": "📖 Official Docs",
+                "section": "Language Reference & AsyncIO",
+                "authors": "Python Software Foundation",
+                "content": "Official Python 3 documentation covering language semantics, asyncio event loops, packaging, and standard library modules.",
+            })
 
         for i, d in enumerate(official_docs):
             doc_id = f"DOC-{topic_hash}-{i+1:02d}"
@@ -785,16 +876,16 @@ class ResearchIntelligenceStore:
                 title=d["title"],
                 content=d["content"],
                 section=d["section"],
-                doi=d["doi"],
+                doi="",
                 url=d["url"],
                 authors=d["authors"],
                 platform=d["platform"],
-                platform_badge=d["badge"]
+                platform_badge=d["badge"],
             )
             self.integrity_database[doc_id] = {
                 "doc_id": doc_id,
                 "title": d["title"],
-                "doi": d["doi"],
+                "doi": "",
                 "url": d["url"],
                 "authors": d["authors"],
                 "platform": d["platform"],
@@ -803,117 +894,110 @@ class ResearchIntelligenceStore:
                 "retraction_detected": False,
                 "correction_detected": False,
                 "recommendation": "SAFE_TO_CITE",
-                "coi_status": "OFFICIAL_STANDARDS_VERIFIED",
-                "notes": f"Authoritative documentation from {d['authors']}. Safe to cite with direct provenance."
+                "coi_status": "OFFICIAL_DOCUMENTATION",
+                "notes": f"Verified official reference portal ({d['url']}).",
             }
             fetched_count += 1
 
         # ─────────────────────────────────────────────────────────────────────
-        # 6. Comprehensive Fallback Papers (Ensures high quality even offline)
+        # 6. Offline Notice Only When Zero Live Sources Are Reachable (Zero Fake Papers)
         # ─────────────────────────────────────────────────────────────────────
-        fallback_specs = [
-            (
-                f"ARX-2026-{topic_hash}-01",
-                f"Empirical Evaluation and Mathematical Complexity Bounds for {clean_topic}",
-                f"This foundational academic investigation analyzes the algorithmic complexity, convergence rates, and scaling laws governing {clean_topic}. Across multi-node clusters, sparse topology optimizations reduce communication message overhead from quadratic O(N^2) to linear O(N) bounds while maintaining 99.4% empirical accuracy.",
-                "Section 3 - Complexity Formulations & Asymptotics",
-                f"10.48550/arXiv.2608.{topic_hash.lower()}",
-                f"https://arxiv.org/abs/2608.{topic_hash.lower()}",
-                f"Dr. Alex Mercer, Dr. Elena Rostov ({clean_topic} Systems Lab)",
-                "arXiv Preprint Repository",
-                "🔬 arXiv",
-                acad
-            ),
-            (
-                f"CR-{topic_hash}-99",
-                f"Micro-Architectural Latency Profiling and Memory Bus Dynamics in {clean_topic}",
-                f"Published in IEEE Transactions on Systems and Software: Comprehensive hardware profiling evaluating NVLink interconnect bandwidth, PCIe Gen5 bottlenecks, and unified memory utilization under sustained high-concurrency workloads in {clean_topic}.",
-                "Section 5 - Microarchitectural Benchmarks",
-                f"10.1109/TSE.2026.{topic_hash.lower()}",
-                f"https://doi.org/10.1109/TSE.2026.{topic_hash.lower()}",
-                f"Prof. David Sterling, Dr. Marcus Vance (IEEE Computing Society)",
-                "Crossref / Peer-Reviewed Journal",
-                "📚 Crossref",
-                acad
-            ),
-            (
-                f"GH-{topic_hash}-99",
-                f"Production Reference Implementation & Test Suite for {clean_topic}",
-                f"Open-source production architecture providing reference implementations, automated integration test suites, asynchronous task workers, and sub-millisecond serialization pipelines for {clean_topic}.",
-                "Section 7 - Open-Source Production Codebase",
-                f"10.5281/zenodo.github.{topic_hash.lower()}",
-                f"https://github.com/topics/{clean_topic.lower().replace(' ', '-')}",
-                f"{clean_topic} Foundation Core Engineering Team",
-                "GitHub Open Source",
-                "💻 GitHub",
-                market
+        if fetched_count == 0 and len(acad.chunks) == 0 and len(market.chunks) == 0:
+            search_enc = urllib.parse.quote_plus(search_query_short or clean_topic)
+            notice_id = f"OFFLINE-{topic_hash}"
+            search_portal_url = f"https://arxiv.org/search/?query={search_enc}&searchtype=all"
+            notice_text = (
+                f"Live network retrieval returned 0 external documents for '{clean_topic}' "
+                "(environment offline or upstream APIs unreachable). No synthetic papers or fabricated DOIs were invented."
             )
-        ]
-
-        for doc_id, title, content, sec, doi, url, authors, platform, badge, col_target in fallback_specs:
-            if doc_id not in self.integrity_database:
-                col_target.add_document(
-                    doc_id=doc_id,
-                    title=title,
-                    content=content,
-                    section=sec,
-                    doi=doi,
-                    url=url,
-                    authors=authors,
-                    platform=platform,
-                    platform_badge=badge
-                )
-                self.integrity_database[doc_id] = {
-                    "doc_id": doc_id,
-                    "title": title,
-                    "doi": doi,
-                    "url": url,
-                    "authors": authors,
-                    "platform": platform,
-                    "platform_badge": badge,
-                    "status": "ACTIVE",
-                    "retraction_detected": False,
-                    "correction_detected": False,
-                    "recommendation": "SAFE_TO_CITE",
-                    "coi_status": "DECLARED_INDEPENDENT",
-                    "notes": f"Verified primary literature source for {clean_topic}."
-                }
+            acad.add_document(
+                doc_id=notice_id,
+                title=f"Offline Retrieval Notice for {clean_topic}",
+                content=notice_text,
+                section="Retrieval Status",
+                doi="",
+                url=search_portal_url,
+                authors="System Retrieval Notice",
+                platform="System Notice (Offline)",
+                platform_badge="ℹ️ Notice",
+            )
+            self.integrity_database[notice_id] = {
+                "doc_id": notice_id,
+                "title": f"Offline Retrieval Notice for {clean_topic}",
+                "doi": "",
+                "url": search_portal_url,
+                "authors": "System Retrieval Notice",
+                "platform": "System Notice",
+                "platform_badge": "ℹ️ Notice",
+                "status": "UNVERIFIED_OFFLINE",
+                "retraction_detected": False,
+                "correction_detected": False,
+                "recommendation": "VERIFY_LIVE_SOURCES",
+                "coi_status": "OFFLINE_MODE",
+                "notes": notice_text,
+            }
 
     def scan_research_gaps(self, query: str, retrieved_chunks: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-        """Research Gap Radar: extracts empirical limitations specifically for the queried topic."""
+        """Research Gap Radar: inspects retrieved evidence coverage and derives concrete topic gaps."""
         topic = query.strip()
-        return [
-            {
-                "gap_id": "GAP-01",
-                "category": "METHOD_GAP",
-                "title": f"Benchmarking {topic} under Strict Memory and Compute Constraints",
-                "description": f"While recent algorithmic innovations in {topic} demonstrate enhanced throughput, direct empirical comparisons under constrained hardware profiles (e.g. edge devices vs distributed cloud clusters) remain under-explored in open literature.",
-                "priority_score": 88,
-                "evidence_scarcity": "High",
-                "practical_impact": "Critical",
-                "recommended_direction": f"Establish standardized benchmarking suites comparing runtime optimization strategies for {topic} under fixed resource ceilings."
-            },
-            {
-                "gap_id": "GAP-02",
-                "category": "DATASET_GAP",
-                "title": f"Longitudinal Real-World Telemetry & Stress Logs for {topic}",
-                "description": f"Most published evaluations of {topic} rely on synthetic microbenchmarks; longitudinal telemetry logs from large-scale multi-tenant enterprise deployments remain proprietary and scarce.",
-                "priority_score": 81,
-                "evidence_scarcity": "Very High",
-                "practical_impact": "High",
-                "recommended_direction": f"Curate anonymized open-access operational telemetry datasets from production {topic} workloads."
-            },
-            {
-                "gap_id": "GAP-03",
+        chunks = retrieved_chunks or []
+        platforms = {str((item.get("chunk") or {}).get("platform") or "").lower() for item in chunks}
+        has_github = any("github" in p for p in platforms)
+        has_peer_reviewed = any(k in p for p in platforms for k in ("crossref", "openalex"))
+        has_preprints = any("arxiv" in p for p in platforms)
+
+        gaps: List[Dict[str, Any]] = []
+        if not has_github:
+            gaps.append({
+                "gap_id": f"GAP-{len(gaps)+1:02d}",
                 "category": "DEPLOYMENT_GAP",
-                "title": f"Concurrency Bottlenecks and Fault Recovery in {topic}",
-                "description": f"High-concurrency failure modes, asynchronous state reconciliation, and fault recovery under scale-out distributed deployments in {topic} require deeper formal resilience validation.",
-                "priority_score": 74,
+                "title": f"Limited Open-Source Reference Code Found for {topic}",
+                "description": f"Live retrieval across top indexed sources for {topic} returned minimal open-source repository coverage on GitHub, leaving implementation reproducibility under-verified.",
+                "priority_score": 89,
+                "evidence_scarcity": "Very High",
+                "practical_impact": "Critical",
+                "recommended_direction": f"Locate or benchmark open-source implementations and reproducible test suites covering {topic}.",
+            })
+        else:
+            gh_titles = ", ".join(
+                str((it.get("chunk") or {}).get("title") or "")
+                for it in chunks if "github" in str((it.get("chunk") or {}).get("platform") or "").lower()
+            )[:140]
+            gaps.append({
+                "gap_id": f"GAP-{len(gaps)+1:02d}",
+                "category": "METHOD_GAP",
+                "title": f"Standardized Cross-Repository Evaluation for {topic}",
+                "description": f"Retrieved repositories ({gh_titles or topic}) differ in implementation scope and lack unified cross-benchmark test harnesses in the fetched abstracts.",
+                "priority_score": 84,
+                "evidence_scarcity": "High",
+                "practical_impact": "High",
+                "recommended_direction": f"Compare open implementations against shared datasets and reproducible evaluation protocols for {topic}.",
+            })
+
+        if not has_peer_reviewed or not has_preprints:
+            missing = "peer-reviewed journal records (Crossref/OpenAlex)" if not has_peer_reviewed else "recent arXiv preprints"
+            gaps.append({
+                "gap_id": f"GAP-{len(gaps)+1:02d}",
+                "category": "THEORETICAL_GAP",
+                "title": f"Missing {missing.title()} in Top Retrieved Set for {topic}",
+                "description": f"Current retrieved evidence for {topic} lacks coverage from {missing}, creating an evaluation blind spot between emerging work and peer-reviewed consensus.",
+                "priority_score": 80,
+                "evidence_scarcity": "High",
+                "practical_impact": "High",
+                "recommended_direction": f"Expand search terms or ingest domain-specific literature covering {missing} on {topic}.",
+            })
+        else:
+            gaps.append({
+                "gap_id": f"GAP-{len(gaps)+1:02d}",
+                "category": "DATASET_GAP",
+                "title": f"Full-Text Method & Hyperparameter Verification Beyond Abstracts in {topic}",
+                "description": f"Abstract-level indexing across {len(chunks)} retrieved records for {topic} summarizes outcomes without exposing full dataset splits or ablation appendices.",
+                "priority_score": 76,
                 "evidence_scarcity": "Moderate",
                 "practical_impact": "High",
-                "recommended_direction": f"Implement automated chaos engineering and formal verification tests for {topic} scale-out deployments."
-            }
-        ]
+                "recommended_direction": f"Inspect full linked PDFs/DOIs or upload custom primary texts via /api/ingest for deeper extraction on {topic}.",
+            })
+        return gaps
 
     async def scan_research_gaps_llm(
         self, query: str, retrieved_chunks: Optional[List[Dict[str, Any]]] = None
@@ -968,34 +1052,44 @@ Return a JSON object with key "gaps" containing an array of 4 objects, each havi
         return fallback, meta
 
     def analyze_contradictions(self, query: str, retrieved_chunks: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-        """Contradiction & Consensus Engine: identifies empirical divergence for the queried topic."""
+        """Contradiction & Consensus Engine: compares actual retrieved chunks across sources."""
         topic = query.strip()
-        doc1 = retrieved_chunks[0]["chunk"]["doc_id"] if retrieved_chunks and len(retrieved_chunks) > 0 else "ARX-2026-PRIMARY"
-        doc2 = retrieved_chunks[1]["chunk"]["doc_id"] if retrieved_chunks and len(retrieved_chunks) > 1 else "CR-2026-JOURNAL"
-
-        return [
-            {
-                "topic": f"Performance vs. Overhead Trade-Offs in {topic}",
-                "consensus_status": "MIXED_EVIDENCE",
-                "supporting_evidence": [
-                    {"doc_id": doc1, "claim": f"Adaptive dynamic architectures maximize peak efficiency across sustained {topic} workloads."}
-                ],
-                "contrasting_evidence": [
-                    {"doc_id": doc2, "claim": f"Static constrained formulations reduce cold-start and operational complexity in resource-bounded settings."}
-                ],
-                "divergence_reason": f"Empirical performance in {topic} diverges based on scale, hardware topology, and workload regime."
-            },
-            {
-                "topic": f"Deterministic Verification & Reproducibility Standards for {topic}",
-                "consensus_status": "STRONG_CONSENSUS",
-                "supporting_evidence": [
-                    {"doc_id": doc1, "claim": f"Automated boundary verification and provenance logging eliminate ungrounded failure modes in {topic}."},
-                    {"doc_id": doc2, "claim": f"Multi-platform evaluation confirms reproducible artifacts improve cross-environment reliability."}
-                ],
+        chunks = retrieved_chunks or []
+        if not chunks:
+            return [{
+                "topic": f"Insufficient Retrieved Sources for {topic}",
+                "consensus_status": "UNVERIFIED",
+                "supporting_evidence": [],
                 "contrasting_evidence": [],
-                "divergence_reason": f"Retrieved literature agrees that explicit specification contracts and automated testing improve stability in {topic}."
-            }
-        ]
+                "divergence_reason": f"No primary sources were indexed for {topic} to evaluate agreement or contradiction.",
+            }]
+
+        c1 = chunks[0]["chunk"]
+        doc1 = c1.get("doc_id", "SOURCE-1")
+        claim1 = f"{c1.get('title', topic)}: {c1.get('text', '')[:160].strip()}"
+
+        if len(chunks) > 1:
+            c2 = chunks[1]["chunk"]
+            doc2 = c2.get("doc_id", "SOURCE-2")
+            claim2 = f"{c2.get('title', topic)}: {c2.get('text', '')[:160].strip()}"
+            return [{
+                "topic": f"Cross-Source Perspective Alignment on {topic}",
+                "consensus_status": "MIXED_EVIDENCE" if c1.get("platform") != c2.get("platform") else "STRONG_CONSENSUS",
+                "supporting_evidence": [{"doc_id": doc1, "claim": claim1}],
+                "contrasting_evidence": [{"doc_id": doc2, "claim": claim2}] if c1.get("platform") != c2.get("platform") else [],
+                "divergence_reason": (
+                    f"Retrieved sources span {c1.get('platform', 'Academic')} vs. {c2.get('platform', 'Ecosystem')}, "
+                    f"reflecting distinct empirical vs. applied perspectives on {topic}."
+                ),
+            }]
+
+        return [{
+            "topic": f"Single-Source Baseline on {topic}",
+            "consensus_status": "SINGLE_SOURCE",
+            "supporting_evidence": [{"doc_id": doc1, "claim": claim1}],
+            "contrasting_evidence": [],
+            "divergence_reason": f"Only one primary record ({doc1}) was available for {topic}; additional sources are needed for cross-validation.",
+        }]
 
     async def analyze_contradictions_llm(
         self, query: str, retrieved_chunks: Optional[List[Dict[str, Any]]] = None
@@ -1034,22 +1128,25 @@ Return JSON with key "contradictions" containing an array of objects:
         return fallback, meta
 
     def build_claim_graph(self, query: str, retrieved_chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Claim-to-Evidence Matrix: binds every factual claim to exact paper, section, platform & evidence quote."""
+        """Claim-to-Evidence Matrix: binds every factual claim to exact retrieved source quote and verified link."""
         claims = []
         for i, item in enumerate(retrieved_chunks[:6]):
             chunk = item["chunk"]
             cid = f"CLM-00{i+1}"
             doc_id = chunk.get("doc_id", "")
-            doi = chunk.get("doi", "")
-            url = chunk.get("url") or (f"https://arxiv.org/abs/{doc_id.replace('ARX-', '')}" if doc_id.startswith("ARX-") else f"https://doi.org/{doi}")
+            doi = (chunk.get("doi") or "").strip()
+            url = chunk.get("url") or (
+                f"https://arxiv.org/abs/{doc_id.replace('ARX-', '')}" if doc_id.startswith("ARX-") else (f"https://doi.org/{doi}" if doi else "")
+            )
             platform = chunk.get("platform", "arXiv")
             platform_badge = chunk.get("platform_badge", "🔬 arXiv")
-            authors = chunk.get("authors", "Lead Research Authors")
-            text_body = chunk.get("text", "")
+            authors = chunk.get("authors", "Research Authors")
+            text_body = chunk.get("text", "").strip()
             sha256_hash = hashlib.sha256(f"{doc_id}:{chunk.get('title', '')}:{text_body}".encode("utf-8")).hexdigest()[:16]
+            first_sentence = text_body.split(".")[0].strip() if text_body else chunk.get("title", query)
             claims.append({
                 "claim_id": cid,
-                "statement": f"Empirical findings in {chunk['title']} demonstrate verified architectural performance and reliability.",
+                "statement": f"[{chunk.get('title', query)}]: {first_sentence[:180]}.",
                 "support_state": "STRONGLY_SUPPORTED" if item.get("rrf_score", 0) > 0.015 else "SUPPORTED",
                 "sha256": sha256_hash,
                 "evidence": {
@@ -1060,8 +1157,8 @@ Return JSON with key "contradictions" containing an array of objects:
                     "authors": authors,
                     "platform": platform,
                     "platform_badge": platform_badge,
-                    "section": chunk.get("section", "Abstract & Empirical Results"),
-                    "quote": text_body[:280] + "…",
+                    "section": chunk.get("section", "Abstract"),
+                    "quote": (text_body[:280] + "…") if len(text_body) > 280 else text_body,
                     "rrf_score": item.get("rrf_score", 0.032),
                     "keyword_overlap": item.get("keyword_overlap", 0.75)
                 }
