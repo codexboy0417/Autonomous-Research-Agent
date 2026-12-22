@@ -297,6 +297,19 @@ function initQueue() {
 
 let pendingSentimentAnalysis = null;
 let currentSentimentAnalysis = null;
+let activeMissionToken = 0;
+
+function resetStuckResearchUi(reasonLabel) {
+  activeMissionToken++;
+  updateMasterProgress(0, reasonLabel || 'System Idle • Awaiting Research Directive');
+  ['The_Boss', 'Dr_Arxiv', 'Vera_Audit', 'Data_Dex', 'Pam_Reproduce', 'Ryan_Consensus'].forEach(id => {
+    updateBadge(id, 'idle');
+    updateAgentProgress(id, 0);
+  });
+  if (officeCanvas && typeof officeCanvas.endResearchMission === 'function') {
+    officeCanvas.endResearchMission();
+  }
+}
 
 async function dispatchResearch(query) {
   appendTerminalLog(`> [USER DIRECTIVE] ${query}`);
@@ -309,6 +322,9 @@ async function dispatchResearch(query) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query })
     });
+    if (!analyzeRes.ok) {
+      throw new Error(`Analyze endpoint returned HTTP ${analyzeRes.status}`);
+    }
     const sa = await analyzeRes.json();
 
     if (sa && !sa.error && (sa.needs_confirmation || !sa.has_valid_subject)) {
@@ -333,6 +349,7 @@ async function startConfirmedResearch(cleanTopic, sentimentAnalysis) {
   const effectiveTopic = (cleanTopic || '').trim();
   if (!effectiveTopic) return;
 
+  const dispatchToken = ++activeMissionToken;
   currentSentimentAnalysis = sentimentAnalysis;
   if (sentimentAnalysis) {
     appendTerminalLog(
@@ -370,25 +387,34 @@ async function startConfirmedResearch(cleanTopic, sentimentAnalysis) {
         confirmed: true
       })
     });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 140)}`);
+    }
     const payload = await res.json();
+    if (payload.error && !payload.status) {
+      throw new Error(payload.error);
+    }
     if (payload.status === 'needs_confirmation' && payload.sentiment_analysis) {
+      resetStuckResearchUi('Paused • Confirm Clarified Feeling & Topic');
       openSentimentModal(payload.sentiment_analysis);
       return;
     }
     if (payload.status === 'needs_clarification') {
       appendTerminalLog(`[SENTIMENT] ${payload.error || 'Please specify a concrete topic.'}`);
-      updateMasterProgress(0, 'Awaiting Concrete Topic');
+      resetStuckResearchUi('Awaiting Concrete Topic');
       return;
     }
 
     // Safety fallback: fetch /api/research/latest if UI didn't render within 7s
     setTimeout(async () => {
+      if (dispatchToken !== activeMissionToken) return;
       const dossierContainer = document.getElementById('dossier-output');
       if (dossierContainer && dossierContainer.querySelector('.dossier-empty')) {
         try {
           const checkRes = await fetch('/api/research/latest');
           const latestData = await checkRes.json();
-          if (latestData && latestData.dossier) {
+          if (latestData && latestData.dossier && dispatchToken === activeMissionToken) {
             console.log('[FALLBACK] Rendered latest payload from endpoint:', latestData);
             renderResearchIntelligence(latestData);
             updateMasterProgress(100, 'Complete • All Evidence Synthesized & Audited');
@@ -398,6 +424,7 @@ async function startConfirmedResearch(cleanTopic, sentimentAnalysis) {
     }, 7000);
   } catch (err) {
     appendTerminalLog(`[ERROR] Failed to dispatch research: ${err.message}`);
+    resetStuckResearchUi(`Dispatch Error • ${err.message}`);
   }
 }
 
@@ -422,6 +449,12 @@ function connectEventStream() {
 }
 
 function handleAgentEvent(evt) {
+  if (evt.status === 'error') {
+    appendTerminalLog(`[ERROR] ${evt.action_log || 'Research pipeline failed'}`);
+    resetStuckResearchUi(evt.action_log || 'Pipeline Error • Ready to Retry');
+    return;
+  }
+
   // Update Master Hive Progress
   if (evt.overall_progress !== undefined && evt.overall_progress !== null) {
     updateMasterProgress(evt.overall_progress, evt.action_log);

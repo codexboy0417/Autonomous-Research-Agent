@@ -521,6 +521,7 @@ class OfficeCanvas {
 
   // ── PHASE 2: All 5 Employees Gather in Manager's Cabin for Briefing ────────
   triggerCabinBriefing() {
+    if (!this.isMissionActive) return;
     this.missionPhase = 'cabin_briefing';
     const boss = this.agents[0];
     const employees = this.agents.slice(1); // Jim, Dwight, Kelly, Pam, Ryan
@@ -569,6 +570,7 @@ class OfficeCanvas {
 
   // ── PHASE 3: Deep Parallel Work at 5 Workstations ───────────────────────────
   triggerDeskWork() {
+    if (!this.isMissionActive) return;
     this.missionPhase = 'desk_work';
     const employees = this.agents.slice(1);
 

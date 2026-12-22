@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 try:
     from backend import __version__ as APP_VERSION
-    from backend.decorators import event_bus, registry
+    from backend.decorators import event_bus, registry, AgentEvent
     from backend.rag_engine import rag_store
     from backend.agents import run_full_office_research
     from backend.llm_manager import llm_manager
@@ -22,7 +22,7 @@ try:
     from backend.sentiment_analyzer import analyze_query_sentiment_async, strip_conversational_wrappers
 except ImportError:
     APP_VERSION = "1.2.0"
-    from decorators import event_bus, registry
+    from decorators import event_bus, registry, AgentEvent
     from rag_engine import rag_store
     from agents import run_full_office_research
     from llm_manager import llm_manager
@@ -133,6 +133,23 @@ async def analyze_research_query(req: AnalyzeQueryRequest):
         return {"error": "Query cannot be empty"}
     return await analyze_query_sentiment_async(query)
 
+async def _execute_research_safe(topic: str, sentiment_analysis: Dict[str, Any]):
+    """Run background research while emitting SSE error events on failure so UI never hangs at 5%."""
+    try:
+        await run_full_office_research(topic, sentiment_analysis)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        await event_bus.emit(AgentEvent(
+            agent_id="The_Boss",
+            status="error",
+            action_log=f"[ERROR] Research pipeline aborted for '{topic}': {exc}",
+            desk_id=0,
+            progress=0.0,
+            overall_progress=0.0,
+            data={"error": str(exc)},
+        ))
+
 @app.post("/api/research")
 async def trigger_research(req: ResearchRequest, background_tasks: BackgroundTasks):
     query = req.query.strip()
@@ -162,7 +179,7 @@ async def trigger_research(req: ResearchRequest, background_tasks: BackgroundTas
         }
 
     # Run pipeline in background task using only the verified clean subject + sentiment lens
-    background_tasks.add_task(run_full_office_research, clean_topic, sa)
+    background_tasks.add_task(_execute_research_safe, clean_topic, sa)
     return {
         "status": "started",
         "query": clean_topic,

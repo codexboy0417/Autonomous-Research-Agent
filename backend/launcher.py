@@ -192,8 +192,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("[INFO] Running frozen build: --reload ignored.", file=sys.stderr)
 
     if use_reload:
+        from pathlib import Path
+        try:
+            from backend.paths import get_bundle_root
+        except ImportError:
+            from paths import get_bundle_root
+        root_dir = get_bundle_root()
+        watch_dirs = [str(p) for p in (Path(root_dir) / "backend", Path(root_dir) / "frontend") if p.is_dir()]
         target = "backend.server:app" if __package__ else "server:app"
-        uvicorn.run(target, host=args.host, port=port, reload=True)
+        uvicorn.run(
+            target,
+            host=args.host,
+            port=port,
+            reload=True,
+            reload_dirs=watch_dirs or None,
+        )
     else:
         fastapi_app = _load_fastapi_app()
         uvicorn.run(fastapi_app, host=args.host, port=port, reload=False)

@@ -246,12 +246,13 @@ CLOUD_PROVIDER_SPECS: Dict[str, CloudProviderSpec] = {
         env_var="GEMINI_API_KEY",
         kind="gemini",
         base_url="https://generativelanguage.googleapis.com/v1beta",
-        default_model="gemini-2.5-flash",
+        default_model="gemini-3-flash-preview",
         curated_models=[
-            "gemini-2.5-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-flash-latest",
             "gemini-2.5-pro",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
+            "gemini-2.5-flash",
         ],
         signup_url="https://aistudio.google.com/apikey",
         reasoning_score=93,
@@ -1007,19 +1008,28 @@ class SmartLLMManager:
         base_url = (st.custom_base_url or spec.base_url).rstrip("/")
 
         if spec.kind == "gemini":
+            def _gemini_payload():
+                gen_cfg: Dict[str, Any] = {
+                    "temperature": temperature,
+                    "maxOutputTokens": max_tokens,
+                }
+                if json_mode:
+                    gen_cfg["responseMimeType"] = "application/json"
+                return {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": gen_cfg,
+                }
+
+            body = _gemini_payload()
             url = f"{base_url}/models/{model}:generateContent?key={api_key}"
-            gen_cfg: Dict[str, Any] = {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens,
-            }
-            if json_mode:
-                gen_cfg["responseMimeType"] = "application/json"
-            body = {
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": gen_cfg,
-            }
             status, data, raw = await _http_request("POST", url, json_body=body, timeout=45.0)
+            if status == 404 and "no longer available" in raw.lower() and model != spec.default_model:
+                model = spec.default_model
+                st.selected_model = model
+                self._save_preferences()
+                url = f"{base_url}/models/{model}:generateContent?key={api_key}"
+                status, data, raw = await _http_request("POST", url, json_body=body, timeout=45.0)
             if status == 200:
                 cands = data.get("candidates") or []
                 if cands:
@@ -1151,6 +1161,7 @@ class SmartLLMManager:
         agent_id: str = "The_Boss",
         task_type: str = "fast_analysis",
         max_tokens: int = 1200,
+        temperature: float = 0.2,
     ) -> Tuple[Optional[Any], Dict[str, Any]]:
         res = await self.generate(
             prompt=prompt,
@@ -1158,7 +1169,7 @@ class SmartLLMManager:
             agent_id=agent_id,
             task_type=task_type,
             max_tokens=max_tokens,
-            temperature=0.2,
+            temperature=temperature,
             json_mode=True,
         )
         if not res["ok"]:

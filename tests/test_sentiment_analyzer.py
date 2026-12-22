@@ -116,6 +116,24 @@ class SentimentAnalyzerTests(unittest.TestCase):
                 mock_runner.assert_called_once()
                 self.assertEqual(mock_runner.call_args[0][0], "Machine Learning")
 
+    def test_analyze_async_with_active_engine_accepts_temperature(self):
+        import asyncio
+        with mock.patch.object(sentiment_analyzer.llm_manager, "has_active_engine", return_value=True), mock.patch.object(
+            sentiment_analyzer.llm_manager,
+            "generate",
+            return_value={
+                "ok": True,
+                "text": '{"clean_topic": "Machine Learning", "sentiment_label": "Exploratory Curiosity", "polarity": "neutral", "clarified_feeling": "Broad introduction.", "research_lens": "Foundations"}',
+                "provider": "google",
+                "model": "gemini-3-flash-preview",
+            },
+        ) as mock_gen:
+            res = asyncio.run(sentiment_analyzer.analyze_query_sentiment_async("Something about Machine Learning"))
+
+        self.assertEqual(res["clean_topic"], "Machine Learning")
+        mock_gen.assert_called_once()
+        self.assertEqual(mock_gen.call_args.kwargs.get("temperature"), 0.1)
+
 
 if __name__ == "__main__":
     unittest.main()
