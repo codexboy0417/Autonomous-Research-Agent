@@ -1135,105 +1135,19 @@ async def build_17_part_academic_dossier_async(
 async def run_full_office_research(
     user_query: str,
     sentiment_analysis: Optional[Dict[str, Any]] = None,
+    depth_tier: str = "standard",
 ) -> Dict[str, Any]:
-    """Coordinates Sentiment Decomposition -> The Boss -> 5 Parallel Specialized Agents -> Distributed Multi-Provider Dossier Synthesis."""
+    """Coordinates Sentiment Decomposition -> Deep Researcher Pipeline (Persistent Vault + 50-1000+ pages)."""
     global latest_research_payload
-    sa = sentiment_analysis or await analyze_query_sentiment_async(user_query)
-    topic = (sa.get("clean_topic") or user_query).strip()
+    try:
+        from backend.research_agents import deep_pipeline
+    except ImportError:
+        from research_agents import deep_pipeline
 
-    # 1. Boss decomposes clean topic & scans AI engines + indexes sources
-    subtasks = await boss_decompose_and_plan(topic, sentiment_analysis=sa)
-
-    # 2. Parallel Workers Start: Dr_Arxiv and Data_Dex first to retrieve topic chunks
-    acad_task = academic_discovery_worker(subtasks["Dr_Arxiv"], topic)
-    mkt_task = market_gap_worker(subtasks["Data_Dex"], topic)
-    acad_res, mkt_res = await asyncio.gather(acad_task, mkt_task)
-
-    combined_chunks = acad_res["evidence"] + mkt_res["evidence"]
-    cited_doc_ids = list(set(item["chunk"]["doc_id"] for item in combined_chunks))
-
-    # Parallel Verification Workers: Vera_Audit, Pam_Reproduce, Ryan_Consensus
-    integ_task = integrity_guardian_worker(subtasks["Vera_Audit"], topic, cited_doc_ids)
-    repro_task = reproducibility_worker(subtasks["Pam_Reproduce"], topic, cited_doc_ids)
-    ryan_task = contradiction_worker(subtasks["Ryan_Consensus"], topic, combined_chunks)
-
-    integ_res, repro_res, ryan_res = await asyncio.gather(integ_task, repro_task, ryan_task)
-
-    # Extract all intelligence datasets
-    citations = [item["chunk"] for item in combined_chunks]
-    gaps = mkt_res["gaps"]
-    integrity_cards = integ_res["integrity_cards"]
-    audit_verdict = integ_res["audit_verdict"]
-    reproducibility_cards = repro_res["reproducibility_cards"]
-    contradictions = ryan_res["contradictions"]
-    claims = ryan_res["claims"]
-
-    # 3. Boss writes final synthesized 17-part academic dossier (load-balanced across active AI engines)
-    pool_desc = ", ".join(llm_manager.active_pool_ids()) or "deterministic fallback"
-    await event_bus.emit(AgentEvent(
-        agent_id="The_Boss",
-        status="writing",
-        action_log=f"Boss distributing 17-part dossier synthesis across [{pool_desc}] for '{topic}'...",
-        desk_id=0,
-        progress=85.0,
-        overall_progress=88.0
-    ))
-
-    dossier_text, dossier_sections, batch_routes = await build_17_part_academic_dossier_async(
-        topic=topic,
-        acad_evidence=acad_res["evidence"],
-        mkt_evidence=mkt_res["evidence"],
-        gaps=gaps,
-        integrity_cards=integrity_cards,
-        audit_verdict=audit_verdict,
-        reproducibility_cards=reproducibility_cards,
-        contradictions=contradictions,
-        claims=claims,
-        acad_summary=acad_res.get("summary", ""),
-        sentiment_analysis=sa,
+    final_payload = await deep_pipeline.run(
+        user_query=user_query,
+        sentiment_analysis=sentiment_analysis,
+        depth_tier=depth_tier,
     )
-
-    fallback_batches = [b for b in batch_routes if b.get("fallback_used")]
-    if llm_manager.has_active_engine() and fallback_batches:
-        st_err = llm_manager.get_status().get("last_error") or fallback_batches[0].get("error") or "provider error"
-        await event_bus.emit(AgentEvent(
-            agent_id="The_Boss",
-            status="warning",
-            action_log=f"[LLM] {len(fallback_batches)}/{len(batch_routes)} synthesis batches used fallback ({st_err}).",
-            desk_id=0,
-            progress=92.0,
-            overall_progress=94.0,
-        ))
-
-    llm_telemetry = llm_manager.get_status()
-    final_payload = {
-        "query": topic,
-        "raw_query": sa.get("raw_query", user_query.strip()),
-        "sentiment_analysis": sa,
-        "dossier": dossier_text,
-        "dossier_sections": dossier_sections,
-        "citations": citations,
-        "audit": audit_verdict,
-        "gaps": gaps,
-        "integrity": integrity_cards,
-        "reproducibility": reproducibility_cards,
-        "contradictions": contradictions,
-        "claims": claims,
-        "llm_telemetry": llm_telemetry,
-        "batch_routes": batch_routes,
-    }
-
     latest_research_payload = final_payload
-
-    # Emit final Done event with full payload and 100% overall progress
-    await event_bus.emit(AgentEvent(
-        agent_id="The_Boss",
-        status="done",
-        action_log=f"17-Part Academic Dossier on '{topic}' synthesized! Engine pool: [{pool_desc}].",
-        desk_id=0,
-        progress=100.0,
-        overall_progress=100.0,
-        data=final_payload
-    ))
-
     return final_payload

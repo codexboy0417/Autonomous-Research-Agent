@@ -338,6 +338,8 @@ class ProviderRuntimeState:
     cooldown_until: float = 0.0
     last_error: str = ""
     last_agent: str = ""
+    runtime_override_model: str = ""
+    runtime_override_until: float = 0.0
 
 
 class SmartLLMManager:
@@ -914,23 +916,25 @@ class SmartLLMManager:
         reason = "balanced"
 
         if pid == "ollama":
-            # Fast single-node concurrency check: avoid queueing behind busy Ollama if cloud APIs are idle
             if self.strategy == "local_first":
                 base += 45.0 if st.in_flight < 2 else -25.0
                 reason = "local_first preference"
             elif self.strategy == "cloud_first":
                 base -= 25.0
                 reason = "cloud backup"
+            elif task_type == "map_extraction":
+                base += 22.0 if st.in_flight < 2 else -22.0
+                reason = "local bulk map extraction"
             else:
                 base += 14.0 if st.in_flight == 0 else -30.0
                 reason = "local zero-cost compute"
         else:
             spec = CLOUD_PROVIDER_SPECS[pid]
-            if task_type == "fast_analysis":
+            if task_type in ("fast_analysis", "map_extraction"):
                 base += spec.speed_score * 0.28
                 reason = "high-speed parallel worker"
-            elif task_type in ("long_synthesis", "reasoning"):
-                base += (spec.reasoning_score * 0.20) + (spec.long_context_score * 0.14)
+            elif task_type in ("long_synthesis", "reasoning", "reduce_synthesis"):
+                base += (spec.reasoning_score * 0.22) + (spec.long_context_score * 0.16)
                 reason = "high-context reasoning fit"
             else:
                 base += spec.speed_score * 0.18 + spec.reasoning_score * 0.12
@@ -950,12 +954,12 @@ class SmartLLMManager:
         return score, reason
 
     def _choose_ollama_model_for_task(self, task_type: str) -> str:
-        """Uses primary efficient model for synthesis/reasoning and optional fast companion for worker subtasks."""
+        """Uses primary efficient model for synthesis/reasoning and optional fast companion for map/worker subtasks."""
         if self.ollama_mode != "auto_efficient" and self.ollama_mode:
             return self.ollama_mode
         primary = self.ollama_state.get("primary_model") or self.providers["ollama"].selected_model
         fast = self.ollama_state.get("fast_model") or primary
-        if task_type == "fast_analysis" and fast:
+        if task_type in ("fast_analysis", "map_extraction") and fast:
             return fast
         return primary
 
@@ -1038,9 +1042,14 @@ class SmartLLMManager:
                     "generationConfig": gen_cfg,
                 }
 
-            candidate_models = [model] + [
+            active_primary = (
+                st.runtime_override_model
+                if (st.runtime_override_model and st.runtime_override_until > time.time())
+                else model
+            )
+            candidate_models = [active_primary] + [
                 m for m in (st.available_models or spec.curated_models)
-                if m != model and m not in {"gemini-2.5-flash", "gemini-2.5-pro"}
+                if m != active_primary and m not in {"gemini-2.5-flash", "gemini-2.5-pro"}
             ]
             last_status, last_data, last_raw = 0, {}, ""
             for cand_idx, cand_model in enumerate(candidate_models[:3]):
@@ -1070,6 +1079,8 @@ class SmartLLMManager:
                     if text:
                         if cand_model != model:
                             st.last_check_note = f"Auto-switched to {cand_model} after {model} HTTP {last_status or 404}"
+                            st.runtime_override_model = cand_model
+                            st.runtime_override_until = time.time() + 180.0
                         return True, text, ""
                     finish_reason = (cands[0].get("finishReason") if cands else "") or "none"
                     return False, "", f"Empty Gemini candidate (finishReason={finish_reason})"
@@ -1108,6 +1119,29 @@ class SmartLLMManager:
             return False, "", "Empty completion choice"
         err = ((data.get("error") or {}).get("message")) or raw[:180]
         return False, "", f"HTTP {status}: {err}"
+
+    async def embed_texts(self, texts: List[str]) -> Optional[List[List[float]]]:
+        """Compute dense embeddings via local Ollama embedding model when available (None if unavailable)."""
+        emb_models = self.ollama_state.get("embedding_models") or []
+        if not (self.ollama_enabled and self.ollama_state.get("daemon_online") and emb_models and texts):
+            return None
+
+        host = self.ollama_state.get("host_url", "http://127.0.0.1:11434")
+        model = emb_models[0]
+        vectors: List[List[float]] = []
+        batch_size = 24
+        for start in range(0, len(texts), batch_size):
+            batch = [t[:2000] for t in texts[start:start + batch_size]]
+            status, data, _ = await _http_request(
+                "POST",
+                f"{host}/api/embed",
+                json_body={"model": model, "input": batch},
+                timeout=30.0,
+            )
+            if status != 200 or not isinstance(data, dict) or not data.get("embeddings"):
+                return None
+            vectors.extend(data["embeddings"])
+        return vectors if len(vectors) == len(texts) else None
 
     async def generate(
         self,

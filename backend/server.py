@@ -6,28 +6,32 @@ import json
 import os
 from contextlib import asynccontextmanager
 from typing import Dict, Any, List, Optional
-from fastapi import FastAPI, BackgroundTasks, Request
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 try:
     from backend import __version__ as APP_VERSION
     from backend.decorators import event_bus, registry, AgentEvent
+    from backend.exporters import export_bibtex, export_json_bundle, export_markdown_bundle, export_ris
     from backend.rag_engine import rag_store
     from backend.agents import run_full_office_research
     from backend.llm_manager import llm_manager
     from backend.paths import get_frontend_dir
     from backend.sentiment_analyzer import analyze_query_sentiment_async, strip_conversational_wrappers
+    from backend.vault import DEPTH_PRESETS, get_vault
 except ImportError:
     APP_VERSION = "1.2.0"
     from decorators import event_bus, registry, AgentEvent
+    from exporters import export_bibtex, export_json_bundle, export_markdown_bundle, export_ris
     from rag_engine import rag_store
     from agents import run_full_office_research
     from llm_manager import llm_manager
     from paths import get_frontend_dir
     from sentiment_analyzer import analyze_query_sentiment_async, strip_conversational_wrappers
+    from vault import DEPTH_PRESETS, get_vault
 
 
 @asynccontextmanager
@@ -60,6 +64,7 @@ class ResearchRequest(BaseModel):
     clean_topic: Optional[str] = None
     sentiment_analysis: Optional[Dict[str, Any]] = None
     confirmed: bool = False
+    depth_tier: str = "standard"
 
 class IngestRequest(BaseModel):
     doc_id: str
@@ -133,10 +138,10 @@ async def analyze_research_query(req: AnalyzeQueryRequest):
         return {"error": "Query cannot be empty"}
     return await analyze_query_sentiment_async(query)
 
-async def _execute_research_safe(topic: str, sentiment_analysis: Dict[str, Any]):
-    """Run background research while emitting SSE error events on failure so UI never hangs at 5%."""
+async def _execute_research_safe(topic: str, sentiment_analysis: Dict[str, Any], depth_tier: str = "standard"):
+    """Run background research while emitting SSE error events on failure so UI never hangs."""
     try:
-        await run_full_office_research(topic, sentiment_analysis)
+        await run_full_office_research(topic, sentiment_analysis, depth_tier=depth_tier)
     except Exception as exc:
         import traceback
         traceback.print_exc()
@@ -151,11 +156,13 @@ async def _execute_research_safe(topic: str, sentiment_analysis: Dict[str, Any])
         ))
 
 @app.post("/api/research")
+@app.post("/api/research/start")
 async def trigger_research(req: ResearchRequest, background_tasks: BackgroundTasks):
     query = req.query.strip()
     if not query:
         return {"error": "Query cannot be empty"}
 
+    depth_tier = req.depth_tier if req.depth_tier in DEPTH_PRESETS else "standard"
     sa = dict(req.sentiment_analysis) if isinstance(req.sentiment_analysis, dict) else await analyze_query_sentiment_async(query)
     if req.clean_topic and req.clean_topic.strip():
         recleaned = strip_conversational_wrappers(req.clean_topic.strip())
@@ -179,11 +186,12 @@ async def trigger_research(req: ResearchRequest, background_tasks: BackgroundTas
         }
 
     # Run pipeline in background task using only the verified clean subject + sentiment lens
-    background_tasks.add_task(_execute_research_safe, clean_topic, sa)
+    background_tasks.add_task(_execute_research_safe, clean_topic, sa, depth_tier)
     return {
         "status": "started",
         "query": clean_topic,
         "raw_query": query,
+        "depth_tier": depth_tier,
         "sentiment_analysis": sa,
     }
 
@@ -305,6 +313,124 @@ async def set_load_balancer_strategy(req: StrategyRequest):
     """Updates the Smart Manager workload balancing strategy."""
     res = llm_manager.set_strategy(req.strategy)
     return {**res, "status": llm_manager.get_status()}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4c. Persistent Research Vault & Multi-Tab Structured Endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _require_run_overview(run_id: str) -> Dict[str, Any]:
+    ov = get_vault().get_run_overview(run_id)
+    if not ov:
+        raise HTTPException(status_code=404, detail=f"Research run '{run_id}' not found")
+    return ov
+
+@app.get("/api/runs")
+async def list_research_runs(limit: int = 25, offset: int = 0):
+    """List persisted deep research runs with page counts and PRISMA summaries."""
+    return {"runs": get_vault().list_runs(limit=limit, offset=offset), "depth_presets": DEPTH_PRESETS}
+
+@app.get("/api/runs/{run_id}/overview")
+async def get_research_run_overview(run_id: str):
+    return _require_run_overview(run_id)
+
+@app.get("/api/runs/{run_id}/raw-vault")
+async def get_research_run_raw_vault(
+    run_id: str,
+    prisma_status: Optional[str] = None,
+    section_type: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 40,
+    offset: int = 0,
+):
+    """Paginated raw retrieved sources and parsed full-text pages."""
+    _require_run_overview(run_id)
+    return get_vault().query_raw_vault(
+        run_id,
+        prisma_status=prisma_status,
+        section_type=section_type,
+        search_text=search,
+        limit=limit,
+        offset=offset,
+    )
+
+@app.get("/api/runs/{run_id}/sources/{doc_id}/pages")
+async def get_research_source_pages(run_id: str, doc_id: str):
+    _require_run_overview(run_id)
+    return {"run_id": run_id, "doc_id": doc_id, "pages": get_vault().get_source_pages(run_id, doc_id)}
+
+@app.get("/api/runs/{run_id}/lineage")
+async def get_research_run_lineage(run_id: str):
+    """Chronological timeline, top authors, venues, and backward/forward citation edges."""
+    _require_run_overview(run_id)
+    return get_vault().get_lineage(run_id)
+
+@app.get("/api/runs/{run_id}/dead-ends")
+async def get_research_run_dead_ends(run_id: str):
+    """Abandoned approaches, failed hypotheses, terminated trials, and retraction forensics."""
+    _require_run_overview(run_id)
+    return {"run_id": run_id, "dead_ends": get_vault().get_dead_ends(run_id)}
+
+@app.get("/api/runs/{run_id}/claims")
+async def get_research_run_claims(
+    run_id: str,
+    verdict: Optional[str] = None,
+    doc_id: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    _require_run_overview(run_id)
+    return get_vault().query_claims(run_id, verdict=verdict, doc_id=doc_id, limit=limit, offset=offset)
+
+@app.get("/api/runs/{run_id}/methods-benchmarks")
+async def get_research_run_methods(run_id: str):
+    _require_run_overview(run_id)
+    return {"run_id": run_id, "methods_benchmarks": get_vault().get_methods_benchmarks(run_id)}
+
+@app.get("/api/runs/{run_id}/contradictions")
+async def get_research_run_contradictions(run_id: str):
+    _require_run_overview(run_id)
+    return {"run_id": run_id, "contradictions": get_vault().get_contradictions(run_id)}
+
+@app.get("/api/runs/{run_id}/gaps-novelty")
+async def get_research_run_gaps(run_id: str):
+    _require_run_overview(run_id)
+    return {"run_id": run_id, "gaps": get_vault().get_gaps_novelty(run_id)}
+
+@app.get("/api/runs/{run_id}/export")
+async def export_research_run(run_id: str, format: str = "bibtex"):
+    """Export Bibliography (.bib / .ris), Complete Markdown Report, or Structured JSON."""
+    _require_run_overview(run_id)
+    vault = get_vault()
+    fmt = format.lower().strip()
+    if fmt == "bibtex":
+        body = export_bibtex(vault, run_id)
+        return Response(
+            content=body,
+            media_type="application/x-bibtex; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{run_id}.bib"'},
+        )
+    if fmt == "ris":
+        body = export_ris(vault, run_id)
+        return Response(
+            content=body,
+            media_type="application/x-research-info-systems; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{run_id}.ris"'},
+        )
+    if fmt == "markdown":
+        body = export_markdown_bundle(vault, run_id)
+        return Response(
+            content=body,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{run_id}.md"'},
+        )
+    if fmt == "json":
+        body = export_json_bundle(vault, run_id)
+        return Response(
+            content=body,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{run_id}.json"'},
+        )
+    raise HTTPException(status_code=400, detail=f"Unsupported export format '{format}'. Use bibtex, ris, markdown, or json.")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 5. Static Frontend Serving
