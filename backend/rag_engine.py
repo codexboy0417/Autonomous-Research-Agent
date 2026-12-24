@@ -279,6 +279,150 @@ class HybridRAGCollection:
         return fused[:top_k]
 
 
+class VaultPageIndex:
+    """
+    Section-aware hybrid retrieval (FAISS dense + BM25Okapi lexical + RRF) across
+    all ingested full-text vault pages. Uses local Ollama embedding models when online
+    and falls back cleanly to deterministic FastEmbedder vectors.
+    """
+
+    def __init__(self):
+        self.pages: List[Dict[str, Any]] = []
+        self.bm25: Optional[BM25Okapi] = None
+        self.faiss_index: Optional[Any] = None
+        self.dim: int = embedder.dim
+        self._use_ollama_emb: bool = False
+        self._corpus_tokens: List[List[str]] = []
+
+    @staticmethod
+    def _tokenize(text: str) -> List[str]:
+        return [w for w in re.findall(r"\b[a-zA-Z0-9_-]{2,}\b", (text or "").lower())]
+
+    @staticmethod
+    def _l2_normalize(vecs: List[List[float]]) -> np.ndarray:
+        arr = np.array(vecs, dtype=np.float32)
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return arr / norms
+
+    async def build_from_vault_async(self, vault: Any, run_id: str) -> int:
+        """Index all raw pages for run_id alongside source metadata."""
+        raw = vault.query_raw_vault(run_id, limit=5000, offset=0)
+        src_map = {s["doc_id"]: s for s in raw.get("sources", [])}
+        pages = raw.get("pages", [])
+        self.pages = []
+        self._corpus_tokens = []
+
+        texts: List[str] = []
+        for p in pages:
+            s = src_map.get(p["doc_id"], {})
+            enriched = {
+                **p,
+                "title": s.get("title", p["doc_id"]),
+                "url": s.get("url", ""),
+                "doi": s.get("doi", ""),
+                "authors": s.get("authors", []),
+                "year": s.get("year"),
+                "venue": s.get("venue", ""),
+                "source_provider": s.get("source_provider", ""),
+                "citation_count": s.get("citation_count", 0),
+            }
+            self.pages.append(enriched)
+            self._corpus_tokens.append(self._tokenize(f"{enriched['title']} {enriched.get('heading', '')} {enriched['raw_text']}"))
+            texts.append(f"{enriched['title']}\n{enriched['raw_text'][:1800]}")
+
+        if not self.pages:
+            self.bm25 = None
+            self.faiss_index = None
+            return 0
+
+        self.bm25 = BM25Okapi(self._corpus_tokens)
+
+        ollama_vecs = None
+        try:
+            ollama_vecs = await llm_manager.embed_texts(texts)
+        except Exception:
+            ollama_vecs = None
+
+        if ollama_vecs and len(ollama_vecs) == len(texts):
+            mat = self._l2_normalize(ollama_vecs)
+            self.dim = int(mat.shape[1])
+            self._use_ollama_emb = True
+        else:
+            mat = embedder.embed(texts)
+            self.dim = embedder.dim
+            self._use_ollama_emb = False
+
+        idx = faiss.IndexFlatIP(self.dim)
+        idx.add(mat)
+        self.faiss_index = idx
+        return len(self.pages)
+
+    async def search_async(
+        self,
+        query: str,
+        section_types: Optional[List[str]] = None,
+        top_k: int = 12,
+        rrf_k: int = 60,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve highest-scoring full-text pages optionally filtered to specific section types."""
+        if not self.pages or self.faiss_index is None:
+            return []
+
+        allowed = set(section_types) if section_types else None
+        q_tokens = self._tokenize(query)
+
+        if self._use_ollama_emb:
+            q_vecs = await llm_manager.embed_texts([query])
+            q_emb = self._l2_normalize(q_vecs) if q_vecs else embedder.embed([query])
+            if q_emb.shape[1] != self.dim:
+                q_emb = None
+        else:
+            q_emb = embedder.embed([query])
+
+        dense_rank_map: Dict[int, int] = {}
+        if q_emb is not None:
+            search_k = len(self.pages) if allowed else min(len(self.pages), max(top_k * 5, 40))
+            dists, idxs = self.faiss_index.search(q_emb, search_k)
+            rank_counter = 1
+            for j, idx in enumerate(idxs[0]):
+                if 0 <= idx < len(self.pages) and dists[0][j] > 0:
+                    if allowed and self.pages[idx].get("section_type") not in allowed:
+                        continue
+                    dense_rank_map[idx] = rank_counter
+                    rank_counter += 1
+
+        bm25_rank_map: Dict[int, int] = {}
+        if self.bm25 and q_tokens:
+            scores = self.bm25.get_scores(q_tokens)
+            sorted_idx = np.argsort(scores)[::-1]
+            rank_counter = 1
+            for idx in sorted_idx[:max(top_k * 5, 60)]:
+                if scores[idx] <= 0:
+                    break
+                if allowed and self.pages[idx].get("section_type") not in allowed:
+                    continue
+                bm25_rank_map[int(idx)] = rank_counter
+                rank_counter += 1
+
+        candidates = set(dense_rank_map.keys()).union(bm25_rank_map.keys())
+        if not candidates:
+            candidates = {
+                i for i, p in enumerate(self.pages)
+                if (not allowed or p.get("section_type") in allowed)
+            }
+
+        results = []
+        for idx in candidates:
+            dr = dense_rank_map.get(idx, 1000)
+            br = bm25_rank_map.get(idx, 1000)
+            rrf = (1.0 / (rrf_k + dr)) + (1.0 / (rrf_k + br))
+            results.append({"page": self.pages[idx], "rrf_score": round(rrf, 5)})
+
+        results.sort(key=lambda x: x["rrf_score"], reverse=True)
+        return results[:top_k]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 5. Research Intelligence Knowledge Store & Dynamic Ingestion
 # ─────────────────────────────────────────────────────────────────────────────
